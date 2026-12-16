@@ -1,16 +1,41 @@
-# Infrastructure for Yandex Cloud Managed Service for Kubernetes cluster and Container Registry
+# Infrastructure for Yandex Cloud Managed Service for Kubernetes cluster and Cloud Registry
 #
 # RU: https://cloud.yandex.ru/docs/managed-gitlab/tutorials/gitlab-containers, https://cloud.yandex.ru/docs/managed-gitlab/tutorials/cr-scanner-with-k8s-and-gitlab
 # EN: https://cloud.yandex.com/en/docs/managed-gitlab/tutorials/gitlab-containers, https://cloud.yandex.com/en/docs/managed-gitlab/tutorials/cr-scanner-with-k8s-and-gitlab
 
-# Set the configuration of Managed Service for Kubernetes cluster and Container Registry
-locals {
-  folder_id     = "" # Your cloud folder ID, same as for provider
-  k8s_version   = "" # Desired version of Kubernetes. For available versions, see the documentation main page: https://cloud.yandex.com/en/docs/managed-kubernetes/concepts/release-channels-and-updates.
-  sa_name       = "" # Service account name. It must be unique in a cloud.
-  registry_name = "" # Container Registry name.
+terraform {
+  required_providers {
+    yandex = {
+      source = "yandex-cloud/yandex"
+    }
+  }
+}
 
-  # The following settings are predefined. Change them only if necessary.
+# Variables for user-defined parameters. Set their values in k8s-and-registry-for-gitlab.auto.tfvars.
+
+variable "folder_id" {
+  type = string # Your cloud folder ID, same as for provider
+}
+
+variable "k8s_version" {
+  type = string # Desired version of Kubernetes. For available versions, see the documentation main page: https://cloud.yandex.com/en/docs/managed-kubernetes/concepts/release-channels-and-updates.
+}
+
+variable "sa_name" {
+  type = string # Service account name. It must be unique in a cloud.
+}
+
+variable "registry_name" {
+  type = string # Cloud Registry name.
+}
+
+variable "zone_id" {
+  type        = string # Availability zone for the subnet and the Kubernetes node group.
+  description = "Availability zone where the subnet and the Kubernetes node group will be created."
+}
+
+# The following settings are predefined. Change them only if necessary.
+locals {
   network_name             = "k8s-network"         # Name of the network
   subnet_name              = "subnet-a"            # Name of the subnet
   zone_a_v4_cidr_blocks    = "10.1.0.0/16"         # CIDR block for the subnet in the ru-central1-a availability zone
@@ -26,9 +51,9 @@ resource "yandex_vpc_network" "k8s-network" {
 }
 
 resource "yandex_vpc_subnet" "subnet-a" {
-  description    = "Subnet in ru-central1-a availability zone"
+  description    = "Subnet in the selected availability zone"
   name           = local.subnet_name
-  zone           = "ru-central1-a"
+  zone           = var.zone_id
   network_id     = yandex_vpc_network.k8s-network.id
   v4_cidr_blocks = [local.zone_a_v4_cidr_blocks]
 }
@@ -147,31 +172,40 @@ resource "yandex_vpc_security_group" "k8s-public-services" {
 
 resource "yandex_iam_service_account" "k8s-sa" {
   description = "Service account to manage the Kubernetes cluster and node group"
-  name        = local.sa_name
+  name        = var.sa_name
 }
 
 # Assign "editor" role to Kubernetes service account
 resource "yandex_resourcemanager_folder_iam_binding" "editor" {
-  folder_id = local.folder_id
+  folder_id = var.folder_id
   role      = "editor"
   members = [
     "serviceAccount:${yandex_iam_service_account.k8s-sa.id}"
   ]
 }
 
-# Assign "container-registry.images.puller" role to Kubernetes service account
+# Assign "cloud-registry.artifacts.puller" role to Kubernetes service account
 resource "yandex_resourcemanager_folder_iam_binding" "images-puller" {
-  folder_id = local.folder_id
-  role      = "container-registry.images.puller"
+  folder_id = var.folder_id
+  role      = "cloud-registry.artifacts.puller"
   members = [
     "serviceAccount:${yandex_iam_service_account.k8s-sa.id}"
   ]
 }
 
-# Assign "container-registry.images.pusher" role to Kubernetes service account
+# Assign "cloud-registry.artifacts.pusher" role to Kubernetes service account
 resource "yandex_resourcemanager_folder_iam_binding" "images-pusher" {
-  folder_id = local.folder_id
-  role      = "container-registry.images.pusher"
+  folder_id = var.folder_id
+  role      = "cloud-registry.artifacts.pusher"
+  members = [
+    "serviceAccount:${yandex_iam_service_account.k8s-sa.id}"
+  ]
+}
+
+# Assign "cloud-registry.artifacts.scanner" role to Kubernetes service account
+resource "yandex_resourcemanager_folder_iam_binding" "images-scanner" {
+  folder_id = var.folder_id
+  role      = "cloud-registry.artifacts.scanner"
   members = [
     "serviceAccount:${yandex_iam_service_account.k8s-sa.id}"
   ]
@@ -183,9 +217,9 @@ resource "yandex_kubernetes_cluster" "k8s-cluster" {
   network_id  = yandex_vpc_network.k8s-network.id
 
   master {
-    version = local.k8s_version
+    version = var.k8s_version
     master_location {
-      zone      = yandex_vpc_subnet.subnet-a.zone
+      zone      = var.zone_id
       subnet_id = yandex_vpc_subnet.subnet-a.id
     }
 
@@ -199,7 +233,8 @@ resource "yandex_kubernetes_cluster" "k8s-cluster" {
   depends_on = [
     yandex_resourcemanager_folder_iam_binding.editor,
     yandex_resourcemanager_folder_iam_binding.images-puller,
-    yandex_resourcemanager_folder_iam_binding.images-pusher
+    yandex_resourcemanager_folder_iam_binding.images-pusher,
+    yandex_resourcemanager_folder_iam_binding.images-scanner
   ]
 }
 
@@ -207,7 +242,7 @@ resource "yandex_kubernetes_node_group" "k8s-node-group" {
   description = "Node group for Managed Service for Kubernetes cluster"
   name        = local.k8s_node_group_name
   cluster_id  = yandex_kubernetes_cluster.k8s-cluster.id
-  version     = local.k8s_version
+  version     = var.k8s_version
 
   scale_policy {
     fixed_scale {
@@ -217,7 +252,7 @@ resource "yandex_kubernetes_node_group" "k8s-node-group" {
 
   allocation_policy {
     location {
-      zone = "ru-central1-a"
+      zone = var.zone_id
     }
   }
 
@@ -242,26 +277,27 @@ resource "yandex_kubernetes_node_group" "k8s-node-group" {
   }
 }
 
-# Container Registry
-resource "yandex_container_registry" "container-registry" {
-  name      = local.registry_name
-  folder_id = local.folder_id
+# Cloud Registry
+resource "yandex_cloudregistry_registry" "cloud-registry" {
+  name      = var.registry_name
+  folder_id = var.folder_id
+
+  kind = "DOCKER" # Required. Artifact format.
+  type = "LOCAL"  # Required. Registry type.
 }
 
-resource "yandex_iam_service_account_key" "sa-auth-key" {
-  description        = "Authorized key for service accaunt"
+# API key for GitLab access to Cloud Registry
+resource "yandex_iam_service_account_api_key" "registry-api-key" {
   service_account_id = yandex_iam_service_account.k8s-sa.id
+  description        = "API key for Cloud Registry access from GitLab CI"
+  scopes = [
+    "yc.cloud-registry.artifacts.push",
+    "yc.cloud-registry.artifacts.pull",
+  ]
 }
 
-# Local file with authorized key data
-resource "local_sensitive_file" "key-json" {
-  content = jsonencode({
-    "id" : "${yandex_iam_service_account_key.sa-auth-key.id}",
-    "service_account_id" : "${yandex_iam_service_account.k8s-sa.id}",
-    "created_at" : "${yandex_iam_service_account_key.sa-auth-key.created_at}",
-    "key_algorithm" : "${yandex_iam_service_account_key.sa-auth-key.key_algorithm}",
-    "public_key" : "${yandex_iam_service_account_key.sa-auth-key.public_key}",
-    "private_key" : "${yandex_iam_service_account_key.sa-auth-key.private_key}"
-  })
-  filename = "key.json"
+output "registry_api_key_secret" {
+  description = "Secret key for Cloud Registry API key. Use as CI_REGISTRY_KEY in GitLab CI/CD."
+  value       = yandex_iam_service_account_api_key.registry-api-key.secret_key
+  sensitive   = true
 }
